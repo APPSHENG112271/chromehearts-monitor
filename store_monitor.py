@@ -37,9 +37,11 @@ Chrome Hearts 官网监控。
 同一件商品的多个尺码链接合并成一条推送。
 
 交给 Muse（可选）：MUSE_CONF 指向一个本机 JSON 文件时启用，请 Muse 加购并填好地址，付款前
-由用户在 Muse 里确认。文件只放本机，不要放进仓库；不存在就不启用。两种方式：
+由用户在 Muse 里确认。文件只放本机，不要放进仓库；不存在就不启用。三种方式：
   {"muse_email": "...@muse.ai"}
       提醒里多一个"交给 Muse"按钮，点开是写好的邮件，用户自己点发送
+  {"muse_email": "...", "shortcut": "MuseBuy"}
+      同样是按钮，但运行 iPhone 上这个名字的快捷指令，把写好的话传给它（比邮件快）
   {"muse_email": "...", "smtp_user": "...@gmail.com", "smtp_pass": "应用专用密码"}
       推送之后自动发邮件，不用点
 
@@ -484,7 +486,9 @@ def muse_conf():
 
 
 def muse_button(urls):
-    """提醒里的"交给 Muse"按钮：打开一封写好的邮件。没配置、或已设成自动发送时返回 None。
+    """提醒里的"交给 Muse"按钮：运行快捷指令，或打开一封写好的邮件。
+
+    没配置、或已设成自动发送时返回 None。
 
     内容要短：整条通知太大时，手机推送服务可能不送达。
     """
@@ -495,9 +499,12 @@ def muse_button(urls):
     body = ("请帮我准备下单，每件 1 件，要 %s（没有尺码就不选）：\r\n%s\r\n"
             "用游客结账，填我的收货地址。付款前先问我。" % (size, "\r\n".join(urls)))
     q = urllib.parse.quote
-    return [{"action": "view", "label": "交给 Muse",
-             "url": "mailto:%s?subject=%s&body=%s" % (q(conf["muse_email"], safe="@"),
-                                                      q("克罗心上新，请帮我下单"), q(body, safe=""))}]
+    if conf.get("shortcut"):
+        link = "shortcuts://run-shortcut?name=%s&input=text&text=%s" % (q(conf["shortcut"], safe=""), q(body, safe=""))
+    else:
+        link = "mailto:%s?subject=%s&body=%s" % (q(conf["muse_email"], safe="@"),
+                                                 q("克罗心上新，请帮我下单"), q(body, safe=""))
+    return [{"action": "view", "label": "交给 Muse", "url": link}]
 
 
 def muse_mail(infos, test=False):
