@@ -46,7 +46,11 @@ Chrome Hearts 官网监控。
       推送之后自动发邮件，不用点
 
 环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS / PREF_SIZE / MUSE_CONF
-用法：python store_monitor.py [run|testpush|testmuse 商品链接]
+用法：python store_monitor.py [run|quick|testpush|testmuse 商品链接]
+  run    完整检查：所有分类，约 20 秒
+  quick  快查：只看首页和首页菜单里会推送的分类，约 5 秒，适合每分钟一次。
+         官网把空分类跳回首页，分类开张时菜单会多出链接，所以上新基本都能看到；
+         菜单里没有的分类、下架和"失明"的判断仍由 run 负责，两者要搭配使用。
 """
 import json
 import os
@@ -85,6 +89,9 @@ RETRY_DELAYS = (2, 5)        # 直连失败后的重试间隔（秒），共 1+2
 RETRY_BUDGET = 150           # 本次运行超过这么多秒后不再重试，避免拖过下一个 5 分钟
 HARD_DEADLINE = 240          # 超过这么多秒后不再发起新的抓取，保证一轮在 5 分钟内结束
 REQUEST_TIMEOUT = 25         # 单次请求超时（秒）
+QUICK_TIMEOUT = 10           # 快查时单次请求超时（秒）；失败不重试，等下一分钟
+QUICK_DEADLINE = 40          # 快查超过这么多秒后不再发起新的抓取
+QUICK_PAUSE = 1800           # 官网拒绝访问（403/429）后，快查停这么多秒
 DETAIL_TIMEOUT = 10          # 推送前读商品页（价格/尺码）的超时；读不到就照常推，不耽误提醒
 PUSH_RETRY_DELAYS = (2, 5, 10)
 BLIND_ALERT_AFTER = 6        # 连续这么多次运行抓不到数据就推提醒（5 分钟一次 ≈ 30 分钟）
@@ -124,6 +131,8 @@ MUTE_WORDS = ("PERFUME", "CANDLE", "INCENSE", "SOAP", "MATCHSTICK", "ASHTRAY", "
 
 START = time.time()
 FAILED = set()   # 本次运行中重试后仍然抓不到的路径（404 不算）
+BLOCKED = set()  # 本次运行中被官网拒绝访问（403/429）的路径
+QUICK = False    # 本次是不是快查
 
 
 def is_muted(pr):
@@ -182,21 +191,25 @@ def _get(url, opener, timeout=REQUEST_TIMEOUT):
 def fetch(path):
     url = BASE + path if path.startswith("/") else path
     err = None
-    if time.time() - START > HARD_DEADLINE:
-        print("[info] %s 超过本次运行时限(%d 秒)，放弃" % (path, HARD_DEADLINE), file=sys.stderr)
+    limit = QUICK_DEADLINE if QUICK else HARD_DEADLINE
+    delays = () if QUICK else RETRY_DELAYS
+    if time.time() - START > limit:
+        print("[info] %s 超过本次运行时限(%d 秒)，放弃" % (path, limit), file=sys.stderr)
         FAILED.add(path)
         return None
-    for i in range(len(RETRY_DELAYS) + 1):
+    for i in range(len(delays) + 1):
         try:
-            return _get(url, _opener(""))
+            return _get(url, _opener(""), QUICK_TIMEOUT if QUICK else REQUEST_TIMEOUT)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
+            if e.code in (403, 429):
+                BLOCKED.add(path)
             err = "HTTP %s" % e.code
         except Exception as e:
             err = str(e)
-        if i < len(RETRY_DELAYS) and time.time() - START < RETRY_BUDGET:
-            time.sleep(RETRY_DELAYS[i])
+        if i < len(delays) and time.time() - START < RETRY_BUDGET:
+            time.sleep(delays[i])
         else:
             break
     print("[info] %s 直连失败(%s)%s" % (path, err, "，改走代理" if PROXY_URL else ""),
@@ -557,11 +570,29 @@ def hand_to_muse(infos):
 
 # ---------- 主流程 ----------
 
+def pause_until(state):
+    """快查暂停到什么时候。官网拒绝访问时先停一阵，免得被彻底拉黑；完整检查不受影响。"""
+    if not BLOCKED:
+        return state.get("pause_until", 0)
+    print("[warn] 官网拒绝访问，快查暂停 %d 分钟" % (QUICK_PAUSE // 60), file=sys.stderr)
+    return int(time.time()) + QUICK_PAUSE
+
+
+def quick_failed(state):
+    """快查没抓到：不计入"失明"次数（由完整检查负责），下一分钟再试。"""
+    print("[quick] 没抓到数据，下次再试", file=sys.stderr)
+    if BLOCKED:
+        state["pause_until"] = pause_until(state)
+        save_state(state)
+    return 1
+
+
 def blind(state, reason):
     """本次没抓到有效数据：累计连续失败次数，达到阈值推一次提醒。返回退出码 1。"""
     print("[error] %s，本次不更新状态" % reason, file=sys.stderr)
     streak = int(state.get("fail_streak", 0)) + 1
     state["fail_streak"] = streak
+    state["pause_until"] = pause_until(state)
     if streak == BLIND_ALERT_AFTER:
         ok = push("Chrome Hearts monitor: blind",
                   "监控已连续 %d 次抓不到官网数据（%s），期间的上新/到货可能漏掉。"
@@ -573,6 +604,7 @@ def blind(state, reason):
 
 
 def main():
+    global QUICK
     if len(sys.argv) > 1 and sys.argv[1] == "testpush":
         ok = push("Chrome Hearts store monitor - test",
                   "测试成功！上新 / 到货都会这样推给你，点开直达商品页。",
@@ -603,24 +635,35 @@ def main():
     known_images = set(state.get("images") or [])
     prev_streak = int(state.get("fail_streak", 0))
 
+    # 还没有基线时必须完整检查，否则没看到的商品之后会被当成上新
+    QUICK = len(sys.argv) > 1 and sys.argv[1] == "quick" and bool(known_products) and links_known
+    if QUICK and time.time() < state.get("pause_until", 0):
+        print("[quick] 官网刚拒绝过访问，快查暂停中")
+        return 0
+
     home = fetch("/")
     if home is None:
-        return blind(state, "首页抓不到")
+        return quick_failed(state) if QUICK else blind(state, "首页抓不到")
 
     # --- 分类发现：首页 + /shop + sitemap ---
     cats = {p for p in internal_paths(home) if RE_CATEGORY.match(p) and p not in STATIC_SKIP}
     cats |= cgid_categories(home)
 
-    shop_pages = fetch_category("/shop") or []
+    shop_pages = [] if QUICK else fetch_category("/shop") or []
     for shop in shop_pages:
         cats |= {p for p in internal_paths(shop) if RE_CATEGORY.match(p) and p not in STATIC_SKIP}
         cats |= cgid_categories(shop)
 
-    cats |= sitemap_categories()
+    if QUICK:
+        cats = {c for c in cats if not link_muted(c)}
+    else:
+        cats |= sitemap_categories()
     cats = {c for c in cats if c not in STATIC_SKIP}
-    print("[info] 共发现 %d 个分类: %s" % (len(cats), ", ".join(sorted(cats))))
+    print("[quick] 快查: %s" % ", ".join(sorted(cats)) if QUICK else
+          "[info] 共发现 %d 个分类: %s" % (len(cats), ", ".join(sorted(cats))))
 
     htmls = [home] + shop_pages
+    listed = set()              # 在分类页上看到的商品，只有它们的售罄标记可靠
     for cat in sorted(cats):
         pages = fetch_category(cat)
         if pages is None:
@@ -632,9 +675,11 @@ def main():
         for h in pages:
             cp |= internal_paths(h)
             sold |= soldout_skus(h)
-        print("[info] %s: 商品 %d 个，售罄 %d 个%s"
-              % (cat, len(products_from(cp)), len(sold),
-                 "（共 %d 页）" % len(pages) if len(pages) > 1 else ""))
+        listed |= set(products_from(cp))
+        if not QUICK:
+            print("[info] %s: 商品 %d 个，售罄 %d 个%s"
+                  % (cat, len(products_from(cp)), len(sold),
+                     "（共 %d 页）" % len(pages) if len(pages) > 1 else ""))
         time.sleep(1)
 
     all_paths = set()
@@ -650,7 +695,8 @@ def main():
     for sku, pr in products.items():
         pr["sold_out"] = sku in soldout_all
         prev = known_products.get(sku)
-        cat_failed = ("/" + pr["cat"]) in failed_pages or (pr["cat"] == "shop" and bool(failed_pages))
+        cat_failed = (("/" + pr["cat"]) in failed_pages or (pr["cat"] == "shop" and bool(failed_pages))
+                      or (QUICK and sku not in listed))
         if prev and cat_failed and "sold_out" in prev:
             pr["sold_out"] = prev["sold_out"]
 
@@ -662,11 +708,13 @@ def main():
         print("[info] 本次有 %d 个页面抓取失败，相关商品沿用上次售罄状态: %s"
               % (len(failed_pages), ", ".join(sorted(failed_pages))))
 
-    if not products:
+    if QUICK and failed_pages and not products:
+        return quick_failed(state)
+    if not products and not QUICK:
         return blind(state, "没抓到任何商品")
 
     # 数据恢复正常：之前发过"失明"提醒的话，告知一声
-    if prev_streak >= BLIND_ALERT_AFTER:
+    if prev_streak >= BLIND_ALERT_AFTER and not QUICK:
         push("Chrome Hearts monitor: recovered",
              "监控已恢复正常（此前连续 %d 次抓不到数据）。" % prev_streak,
              priority="default", tags="white_check_mark")
@@ -784,8 +832,8 @@ def main():
         to_save.pop(sku, None)
     for sku in unsent_restock:
         to_save[sku] = known_products[sku]      # 保持原状态，下次仍判定为到货
-    # 累计已知商品连续多少次不在官网上；有页面没抓到时不算，避免误判下架
-    if not FAILED:
+    # 累计已知商品连续多少次不在官网上；有页面没抓到、或只是快查时不算，避免误判下架
+    if not FAILED and not QUICK:
         for sku, pr in known_products.items():
             if sku not in products:
                 pr["miss"] = min(pr.get("miss", 0) + 1, RELIST_AFTER)
@@ -794,7 +842,8 @@ def main():
                 "links": sorted((known_links | page_paths) - unsent_links),
                 "images": sorted(set(known_images) | images),
                 "updated": int(time.time()),
-                "fail_streak": 0})
+                "pause_until": pause_until(state),
+                "fail_streak": prev_streak if QUICK else 0})
     hand_to_muse(for_muse)      # 状态已存好，发邮件再慢或失败也不会重复推送
     return 0
 
