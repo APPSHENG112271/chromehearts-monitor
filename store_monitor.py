@@ -36,10 +36,12 @@ Chrome Hearts 官网监控。
 推送内容：带价格和有货尺码；设置 PREF_SIZE（如 M）后，该尺码有货时链接会直接选好它。
 同一件商品的多个尺码链接合并成一条推送。
 
-交给 Muse（可选）：MUSE_CONF 指向一个本机 JSON 文件时，推送之后再给 Muse 的邮箱发一封
-邮件，请它加购并填好地址；付款前由用户在 Muse 里确认。文件内容：
-  {"muse_email": "...@muse.ai", "smtp_user": "...@gmail.com", "smtp_pass": "应用专用密码"}
-文件含密码，只放本机，不要放进仓库。文件不存在就不启用。
+交给 Muse（可选）：MUSE_CONF 指向一个本机 JSON 文件时启用，请 Muse 加购并填好地址，付款前
+由用户在 Muse 里确认。文件只放本机，不要放进仓库；不存在就不启用。两种方式：
+  {"muse_email": "...@muse.ai"}
+      提醒里多一个"交给 Muse"按钮，点开是写好的邮件，用户自己点发送
+  {"muse_email": "...", "smtp_user": "...@gmail.com", "smtp_pass": "应用专用密码"}
+      推送之后自动发邮件，不用点
 
 环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS / PREF_SIZE / MUSE_CONF
 用法：python store_monitor.py [run|testpush|testmuse 商品链接]
@@ -434,7 +436,7 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
-def push(title, body, click=None, priority="high", tags="shopping_bags"):
+def push(title, body, click=None, priority="high", tags="shopping_bags", actions=None):
     """推送成功返回 True；失败（重试后仍失败）返回 False。未配置 topic 视为无需推送。"""
     if not NTFY_TOPIC:
         print("[warn] 未设置 NTFY_TOPIC，跳过推送", file=sys.stderr)
@@ -447,6 +449,8 @@ def push(title, body, click=None, priority="high", tags="shopping_bags"):
         req.add_header("Tags", tags)
         if click:
             req.add_header("Click", click)
+        if actions:
+            req.add_header("Actions", json.dumps(actions))
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 r.read()
@@ -454,6 +458,9 @@ def push(title, body, click=None, priority="high", tags="shopping_bags"):
             return True
         except Exception as e:
             print("[error] 推送失败(第 %d 次): %s" % (i + 1, e), file=sys.stderr)
+            if actions:
+                actions = None      # 按钮不能耽误提醒：重试时去掉按钮
+                continue
             if i < len(PUSH_RETRY_DELAYS):
                 time.sleep(PUSH_RETRY_DELAYS[i])
     return False
@@ -467,12 +474,30 @@ def muse_conf():
         return None
     try:
         conf = json.loads(Path(MUSE_CONF).read_text(encoding="utf-8-sig"))
-        if all(conf.get(k) for k in ("muse_email", "smtp_user", "smtp_pass")):
+        if conf.get("muse_email"):
+            conf["auto"] = bool(conf.get("smtp_user") and conf.get("smtp_pass"))
             return conf
         print("[warn] Muse 设置不完整，跳过", file=sys.stderr)
     except Exception as e:
         print("[warn] Muse 设置读取失败(%s)，跳过" % type(e).__name__, file=sys.stderr)
     return None
+
+
+def muse_button(urls):
+    """提醒里的"交给 Muse"按钮：打开一封写好的邮件。没配置、或已设成自动发送时返回 None。
+
+    内容要短：整条通知太大时，手机推送服务可能不送达。
+    """
+    conf = muse_conf()
+    if not conf or conf["auto"] or not urls:
+        return None
+    size = "%s 码" % PREF_SIZE if PREF_SIZE else "我平时穿的尺码"
+    body = ("请帮我准备下单，每件 1 件，要 %s（没有尺码就不选）：\r\n%s\r\n"
+            "用游客结账，填我的收货地址。付款前先问我。" % (size, "\r\n".join(urls)))
+    q = urllib.parse.quote
+    return [{"action": "view", "label": "交给 Muse",
+             "url": "mailto:%s?subject=%s&body=%s" % (q(conf["muse_email"], safe="@"),
+                                                      q("克罗心上新，请帮我下单"), q(body, safe=""))}]
 
 
 def muse_mail(infos, test=False):
@@ -516,7 +541,7 @@ def send_muse(conf, infos, test=False):
 def hand_to_muse(infos):
     """推送之后调用；失败只提醒用户自己买，不影响监控和状态。"""
     conf = muse_conf()
-    if not conf or not infos:
+    if not conf or not conf["auto"] or not infos:
         return
     if not send_muse(conf, infos[:MUSE_MAX_ITEMS]):
         push("Chrome Hearts: Muse not reached",
@@ -557,7 +582,12 @@ def main():
         if not item:
             print("[error] 不是官网商品链接", file=sys.stderr)
             return 1
-        return 0 if send_muse(conf, [describe(item)[0]], test=True) else 1
+        info, url, _ = describe(item)
+        if conf["auto"]:
+            return 0 if send_muse(conf, [info], test=True) else 1
+        ok = NTFY_TOPIC and push("Chrome Hearts TEST: Muse button", "【测试，不是真的上新】\n" + info,
+                                 click=url, actions=muse_button([url]))
+        return 0 if ok else 1
 
     state = load_state()
     known_products = state.get("products") or state.get("skus") or {}
@@ -686,18 +716,21 @@ def main():
               % (len(known_products), len(soldout_all)))
     elif total > MAX_PUSH:
         print("[WARN] 一次出现 %d 处变化，合并成一条推送" % total)
+        urls, began = [], time.time()
+        if muse_conf():
+            for skus in new_groups + restock_groups:
+                if len(urls) >= MUSE_MAX_ITEMS or time.time() - began > 15:
+                    break
+                info, url, buy = describe(products[skus[0]])
+                if buy:
+                    for_muse.append(info)
+                    urls.append(url)
         if not push("Chrome Hearts: %d changes" % total,
                     "官网出现 %d 处变化（新品 %d、到货 %d、新页面 %d）：\n%s"
                     % (total, len(new_groups), len(restock_groups), len(new_links), BASE),
-                    click=BASE):
+                    click=BASE, actions=muse_button(urls)):
             unsent_new, unsent_restock, unsent_links = set(new_skus), set(restocked), set(new_links)
-        elif muse_conf():
-            for skus in new_groups + restock_groups:
-                info, _, buy = describe(products[skus[0]])
-                if buy:
-                    for_muse.append(info)
-                if len(for_muse) >= MUSE_MAX_ITEMS:
-                    break
+            for_muse = []
     else:
         for skus in new_groups:
             pr = products[skus[0]]
@@ -706,7 +739,8 @@ def main():
                 print("[NEW-PRODUCT] %s %s %s" % (sku, pr["name"], products[sku]["url"]))
             info, url, buy = describe(pr)
             if not push("Chrome Hearts NEW: %s" % pr["cat"],
-                        "上新了！%s\n%s" % (tag, info), click=url):
+                        "上新了！%s\n%s" % (tag, info), click=url,
+                        actions=muse_button([url]) if buy else None):
                 unsent_new.update(skus)
             elif buy:
                 for_muse.append(info)
@@ -718,7 +752,8 @@ def main():
                    else "下架过的这件重新上架")
             info, url, buy = describe(pr)
             if not push("Chrome Hearts RESTOCK: %s" % pr["cat"],
-                        "到货了！%s：\n%s" % (why, info), click=url, tags="rotating_light"):
+                        "到货了！%s：\n%s" % (why, info), click=url, tags="rotating_light",
+                        actions=muse_button([url]) if buy else None):
                 unsent_restock.update(skus)
             elif buy:
                 for_muse.append(info)
