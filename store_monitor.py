@@ -497,7 +497,7 @@ def muse_button(urls):
         return None
     size = "%s 码" % PREF_SIZE if PREF_SIZE else "我平时穿的尺码"
     body = ("请帮我准备下单，每件 1 件，要 %s（没有尺码就不选）：\r\n%s\r\n"
-            "用游客结账，填我的收货地址。付款前先问我。" % (size, "\r\n".join(urls)))
+            "用游客结账，不要登录。姓名、地址、电话、邮箱用你记住的，不要再问。付款前先问我。" % (size, "\r\n".join(urls)))
     q = urllib.parse.quote
     if conf.get("shortcut"):
         link = "shortcuts://run-shortcut?name=%s&input=text&text=%s" % (q(conf["shortcut"], safe=""), q(body, safe=""))
