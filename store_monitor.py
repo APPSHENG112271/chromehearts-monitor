@@ -62,6 +62,7 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
 
 MAX_PUSH = 8
+RELIST_AFTER = 3             # 商品连续这么多次运行不在官网上，就算下架；之后再出现按到货推送
 RETRY_DELAYS = (2, 5)        # 直连失败后的重试间隔（秒），共 1+2 次尝试
 RETRY_BUDGET = 150           # 本次运行超过这么多秒后不再重试，避免拖过下一个 5 分钟
 HARD_DEADLINE = 240          # 超过这么多秒后不再发起新的抓取，保证一轮在 5 分钟内结束
@@ -481,7 +482,10 @@ def main():
     restocked = []
     for sku, pr in products.items():
         prev = known_products.get(sku)
-        if prev and prev.get("sold_out") is True and pr["sold_out"] is False:
+        if not prev or pr["sold_out"]:
+            continue
+        # 售罄 -> 有货，或者下架过一段时间后又重新上架
+        if prev.get("sold_out") is True or prev.get("miss", 0) >= RELIST_AFTER:
             restocked.append(sku)
 
     if links_known:
@@ -530,8 +534,9 @@ def main():
         for sku in restocked:
             pr = products[sku]
             print("[RESTOCK] %s %s %s" % (sku, pr["name"], pr["url"]))
+            why = "之前售罄的这件重新有货" if known_products[sku].get("sold_out") else "下架过的这件重新上架"
             if not push("Chrome Hearts RESTOCK: %s" % pr["cat"],
-                        "到货了！之前售罄的这件重新有货：\n%s\n%s" % (pr["name"], pr["url"]),
+                        "到货了！%s：\n%s\n%s" % (why, pr["name"], pr["url"]),
                         click=pr["url"], tags="rotating_light"):
                 unsent_restock.add(sku)
         for pp in sorted(new_links):
@@ -553,7 +558,12 @@ def main():
     for sku in unsent_new:
         to_save.pop(sku, None)
     for sku in unsent_restock:
-        to_save[sku] = known_products[sku]      # 保持"售罄"，下次仍判定为到货
+        to_save[sku] = known_products[sku]      # 保持原状态，下次仍判定为到货
+    # 累计已知商品连续多少次不在官网上；有页面没抓到时不算，避免误判下架
+    if not FAILED:
+        for sku, pr in known_products.items():
+            if sku not in products:
+                pr["miss"] = min(pr.get("miss", 0) + 1, RELIST_AFTER)
     known_products.update(to_save)
     save_state({"products": known_products,
                 "links": sorted((known_links | page_paths) - unsent_links),
