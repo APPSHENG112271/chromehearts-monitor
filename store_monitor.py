@@ -33,7 +33,10 @@ Chrome Hearts 官网监控。
 推送范围：推服装和饰品（含眼镜）。baccarat / scents / slippers 等其他分类静默记录，
 不推送（MUTE_CATS 可改）。
 
-环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS
+推送内容：带价格和有货尺码；设置 PREF_SIZE（如 M）后，该尺码有货时链接会直接选好它。
+同一件商品的多个尺码链接合并成一条推送。
+
+环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS / PREF_SIZE
 用法：python store_monitor.py [run|testpush]
 """
 import json
@@ -57,6 +60,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 WATCH_BANNER = os.environ.get("WATCH_BANNER", "").strip() == "1"
 STATE_PATH = Path(os.environ.get("STATE_PATH", "state/store_seen.json"))
+PREF_SIZE = os.environ.get("PREF_SIZE", "").strip().upper()
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
@@ -67,6 +71,7 @@ RETRY_DELAYS = (2, 5)        # 直连失败后的重试间隔（秒），共 1+2
 RETRY_BUDGET = 150           # 本次运行超过这么多秒后不再重试，避免拖过下一个 5 分钟
 HARD_DEADLINE = 240          # 超过这么多秒后不再发起新的抓取，保证一轮在 5 分钟内结束
 REQUEST_TIMEOUT = 25         # 单次请求超时（秒）
+DETAIL_TIMEOUT = 10          # 推送前读商品页（价格/尺码）的超时；读不到就照常推，不耽误提醒
 PUSH_RETRY_DELAYS = (2, 5, 10)
 BLIND_ALERT_AFTER = 6        # 连续这么多次运行抓不到数据就推提醒（5 分钟一次 ≈ 30 分钟）
 
@@ -89,6 +94,11 @@ RE_CATEGORY = re.compile(r'^/[a-z0-9\-]{2,}$')
 # "show more" 按钮里的下一页参数：...Search-UpdateGrid?cgid=xxx&start=12&sz=12
 RE_NEXT = re.compile(r'Search-UpdateGrid\?[^"\']*?start=(\d+)(?:&amp;|&)sz=(\d+)', re.I)
 MAX_PAGES = 10               # 单个分类最多翻几页，防止死循环
+# 商品页上的颜色/尺码选项：class 里 selectable = 有货，unselectable = 没货
+RE_SWATCH = re.compile(r'<span\b[^>]*data-attr-value="([^"]+)"[^>]*'
+                       r'class="([^"]*\b(color|size)-value\b[^"]*)"[^>]*>([^<]*)', re.I)
+RE_MASTER = re.compile(r'dwvar_([A-Za-z0-9]+)_size=', re.I)
+RE_PRICE = re.compile(r'<span class="value" content="\$?([\d.,]+)"', re.I)
 
 # 只关心服装和饰品：这些分类的上新/到货/新页面只记录、不推送。
 # 其余（包括没见过的新分类）一律推送，避免漏掉新 drop。
@@ -145,13 +155,13 @@ def _opener(proxy_url=""):
     return urllib.request.build_opener(*handlers)
 
 
-def _get(url, opener):
+def _get(url, opener, timeout=REQUEST_TIMEOUT):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     })
-    with opener.open(req, timeout=REQUEST_TIMEOUT) as r:
+    with opener.open(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
 
 
@@ -312,6 +322,70 @@ def fetch_category(cat):
             break
         pages.append(html)
     return pages
+
+
+# ---------- 推送内容 ----------
+
+def same_item(sku, pr):
+    """同一件商品的不同尺码/颜色链接归为一组（款号和尾号相同，中间是颜色尺码）。"""
+    return (pr["cat"], pr["name"], sku[:6], sku[-3:])
+
+
+def grouped(skus, products):
+    groups = {}
+    for sku in sorted(skus):
+        groups.setdefault(same_item(sku, products[sku]), []).append(sku)
+    return list(groups.values())
+
+
+def preselected(link, size):
+    """确认选码链接打得开、而且确实选中了该尺码（拼错时官网会报 500）。"""
+    try:
+        html = _get(link, _opener(""), DETAIL_TIMEOUT)
+    except Exception as e:
+        print("[info] 选码链接不可用(%s)，改用普通链接: %s" % (e, link), file=sys.stderr)
+        return False
+    return any(v == size and k.lower() == "size" and "selected" in c.split()
+               for v, c, k, _ in RE_SWATCH.findall(html))
+
+
+def describe(pr):
+    """读一次商品页，返回 (推送里的说明文字, 点开的链接)。读不到就只给名字和原链接。"""
+    name, url = pr["name"], pr["url"]
+    try:
+        html = _get(url, _opener(""), DETAIL_TIMEOUT)
+    except Exception as e:
+        print("[info] 商品页读取失败(%s)，推送不带尺码: %s" % (e, url), file=sys.stderr)
+        return "%s\n%s" % (name, url), url
+
+    m = RE_PRICE.search(html)
+    lines = ["%s  $%s" % (name, re.sub(r"\.00$", "", m.group(1))) if m else name]
+    sizes, colors = [], []
+    for value, cls, kind, label in RE_SWATCH.findall(html):
+        if "selectable" in cls.split():
+            (sizes if kind.lower() == "size" else colors).append((value, label.strip() or value))
+    has_sizes = any(k.lower() == "size" for _, _, k, _ in RE_SWATCH.findall(html))
+    names = "、".join(label for _, label in sizes)
+    pref = next((v for v, label in sizes if PREF_SIZE and label.upper() == PREF_SIZE), None)
+    master = RE_MASTER.search(html)
+    if pref and master:
+        mid = master.group(1)
+        link = "%s/%s.html?dwvar_%s_size=%s" % (url.rsplit("/", 1)[0], mid, mid, pref)
+        if len(colors) == 1:
+            link += "&dwvar_%s_color=%s" % (mid, colors[0][0])
+        if preselected(link, pref):
+            url = link
+            lines.append("%s 码有货，点开已选好%s" % (PREF_SIZE, "，颜色要自己选" if len(colors) > 1 else ""))
+        else:
+            lines.append("%s 码有货，点开后自己选" % PREF_SIZE)
+    elif sizes and PREF_SIZE and any(re.match(r"(XS|S|M|L|X+L)$", n.upper()) for _, n in sizes):
+        lines.append("%s 码没货" % PREF_SIZE)
+    if sizes:
+        lines.append("有货尺码：%s" % names)
+    elif has_sizes:
+        lines.append("所有尺码暂时都没货")
+    lines.append(url)
+    return "\n".join(lines), url
 
 
 # ---------- 状态 / 推送 ----------
@@ -508,7 +582,8 @@ def main():
     if WATCH_BANNER and known_images:
         new_images = [i for i in images if i not in known_images]
 
-    total = len(new_skus) + len(restocked) + len(new_links)
+    new_groups, restock_groups = grouped(new_skus, products), grouped(restocked, products)
+    total = len(new_groups) + len(restock_groups) + len(new_links)
 
     # 没推送成功的条目不记入状态，下次运行会再推一次
     unsent_new, unsent_restock, unsent_links = set(), set(), set()
@@ -520,25 +595,29 @@ def main():
         print("[WARN] 一次出现 %d 处变化，合并成一条推送" % total)
         if not push("Chrome Hearts: %d changes" % total,
                     "官网出现 %d 处变化（新品 %d、到货 %d、新页面 %d）：\n%s"
-                    % (total, len(new_skus), len(restocked), len(new_links), BASE),
+                    % (total, len(new_groups), len(restock_groups), len(new_links), BASE),
                     click=BASE):
             unsent_new, unsent_restock, unsent_links = set(new_skus), set(restocked), set(new_links)
     else:
-        for sku in new_skus:
-            pr = products[sku]
-            tag = "（已售罄）" if pr["sold_out"] else ""
-            print("[NEW-PRODUCT] %s %s %s" % (sku, pr["name"], pr["url"]))
+        for skus in new_groups:
+            pr = products[skus[0]]
+            tag = "（已售罄）" if all(products[k]["sold_out"] for k in skus) else ""
+            for sku in skus:
+                print("[NEW-PRODUCT] %s %s %s" % (sku, pr["name"], products[sku]["url"]))
+            info, url = describe(pr)
             if not push("Chrome Hearts NEW: %s" % pr["cat"],
-                        "上新了！%s\n%s\n%s" % (tag, pr["name"], pr["url"]), click=pr["url"]):
-                unsent_new.add(sku)
-        for sku in restocked:
-            pr = products[sku]
-            print("[RESTOCK] %s %s %s" % (sku, pr["name"], pr["url"]))
-            why = "之前售罄的这件重新有货" if known_products[sku].get("sold_out") else "下架过的这件重新上架"
+                        "上新了！%s\n%s" % (tag, info), click=url):
+                unsent_new.update(skus)
+        for skus in restock_groups:
+            pr = products[skus[0]]
+            for sku in skus:
+                print("[RESTOCK] %s %s %s" % (sku, pr["name"], products[sku]["url"]))
+            why = ("之前售罄的这件重新有货" if any(known_products[k].get("sold_out") for k in skus)
+                   else "下架过的这件重新上架")
+            info, url = describe(pr)
             if not push("Chrome Hearts RESTOCK: %s" % pr["cat"],
-                        "到货了！%s：\n%s\n%s" % (why, pr["name"], pr["url"]),
-                        click=pr["url"], tags="rotating_light"):
-                unsent_restock.add(sku)
+                        "到货了！%s：\n%s" % (why, info), click=url, tags="rotating_light"):
+                unsent_restock.update(skus)
         for pp in sorted(new_links):
             print("[NEW-PAGE] %s" % pp)
             if not push("Chrome Hearts NEW PAGE",
