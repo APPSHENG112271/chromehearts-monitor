@@ -30,7 +30,7 @@ Chrome Hearts 官网监控。
   - 首页连续抓不到 BLIND_ALERT_AFTER 次会推一条"监控失明"提醒，恢复后再推一条
   - 首页抓不到 / 没抓到商品时退出码为 1
 
-推送范围：只推服装类。baccarat / scents / eyewear / slippers 等非服装分类静默记录，
+推送范围：推服装和饰品（含眼镜）。baccarat / scents / slippers 等其他分类静默记录，
 不推送（MUTE_CATS 可改）。
 
 环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS
@@ -90,20 +90,20 @@ RE_CATEGORY = re.compile(r'^/[a-z0-9\-]{2,}$')
 RE_NEXT = re.compile(r'Search-UpdateGrid\?[^"\']*?start=(\d+)(?:&amp;|&)sz=(\d+)', re.I)
 MAX_PAGES = 10               # 单个分类最多翻几页，防止死循环
 
-# 只关心服装：这些非服装分类的上新/到货/新页面只记录、不推送。
+# 只关心服装和饰品：这些分类的上新/到货/新页面只记录、不推送。
 # 其余（包括没见过的新分类）一律推送，避免漏掉新 drop。
 # 可用环境变量 MUTE_CATS（逗号分隔）覆盖；设为空字符串表示全部都推。
 MUTE_CATS = {c.strip().lower() for c in
-             os.environ.get("MUTE_CATS", "baccarat,scents,eyewear,slippers").split(",") if c.strip()}
+             os.environ.get("MUTE_CATS", "baccarat,scents,slippers").split(",") if c.strip()}
 MUTE_WORDS = ("PERFUME", "CANDLE", "INCENSE", "SOAP", "MATCHSTICK", "ASHTRAY", "DECANTER",
-              "TUMBLER", "GLASS", "FLUTE", "MARTINI", "SLIPPER", "SUNGLASS")
+              "TUMBLER", "SHOT GLASS", "FLUTE", "MARTINI", "SLIPPER")
 
 START = time.time()
 FAILED = set()   # 本次运行中重试后仍然抓不到的路径（404 不算）
 
 
 def is_muted(pr):
-    """非服装类商品：所在分类在 MUTE_CATS 里，或名称含 MUTE_WORDS 里的词。"""
+    """不关心的商品：所在分类在 MUTE_CATS 里，或名称含 MUTE_WORDS 里的词。"""
     if pr.get("cat") in MUTE_CATS:
         return True
     name = (pr.get("name") or "").upper()
@@ -493,7 +493,7 @@ def main():
     else:
         new_links = []
 
-    # 非服装类（香水、杯具、眼镜、拖鞋等）只记录、不推送
+    # 不关心的分类（香水、杯具、拖鞋等）只记录、不推送
     for sku in new_skus + restocked:
         if is_muted(products[sku]):
             print("[mute] %s %s（不推送）" % (sku, products[sku]["name"]))
