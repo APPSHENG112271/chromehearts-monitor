@@ -36,20 +36,28 @@ Chrome Hearts 官网监控。
 推送内容：带价格和有货尺码；设置 PREF_SIZE（如 M）后，该尺码有货时链接会直接选好它。
 同一件商品的多个尺码链接合并成一条推送。
 
-环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS / PREF_SIZE
-用法：python store_monitor.py [run|testpush]
+交给 Muse（可选）：MUSE_CONF 指向一个本机 JSON 文件时，推送之后再给 Muse 的邮箱发一封
+邮件，请它加购并填好地址；付款前由用户在 Muse 里确认。文件内容：
+  {"muse_email": "...@muse.ai", "smtp_user": "...@gmail.com", "smtp_pass": "应用专用密码"}
+文件含密码，只放本机，不要放进仓库。文件不存在就不启用。
+
+环境变量：NTFY_TOPIC / NTFY_SERVER / PROXY_URL / WATCH_BANNER / STATE_PATH / MUTE_CATS / PREF_SIZE / MUSE_CONF
+用法：python store_monitor.py [run|testpush|testmuse 商品链接]
 """
 import json
 import os
 import random
 import re
 import shutil
+import smtplib
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from pathlib import Path
 
 BASE = "https://www.chromehearts.com"
@@ -61,6 +69,8 @@ PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 WATCH_BANNER = os.environ.get("WATCH_BANNER", "").strip() == "1"
 STATE_PATH = Path(os.environ.get("STATE_PATH", "state/store_seen.json"))
 PREF_SIZE = os.environ.get("PREF_SIZE", "").strip().upper()
+MUSE_CONF = os.environ.get("MUSE_CONF", "").strip()
+MUSE_MAX_ITEMS = 5           # 一封邮件最多交给 Muse 几件
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
@@ -350,13 +360,16 @@ def preselected(link, size):
 
 
 def describe(pr):
-    """读一次商品页，返回 (推送里的说明文字, 点开的链接)。读不到就只给名字和原链接。"""
+    """读一次商品页，返回 (推送里的说明文字, 点开的链接, 能不能交给 Muse 买)。
+
+    读不到页面就只给名字和原链接，仍然交给 Muse（由它打开确认）。
+    """
     name, url = pr["name"], pr["url"]
     try:
         html = _get(url, _opener(""), DETAIL_TIMEOUT)
     except Exception as e:
         print("[info] 商品页读取失败(%s)，推送不带尺码: %s" % (e, url), file=sys.stderr)
-        return "%s\n%s" % (name, url), url
+        return "%s\n%s" % (name, url), url, True
 
     m = RE_PRICE.search(html)
     lines = ["%s  $%s" % (name, re.sub(r"\.00$", "", m.group(1))) if m else name]
@@ -385,7 +398,10 @@ def describe(pr):
     elif has_sizes:
         lines.append("所有尺码暂时都没货")
     lines.append(url)
-    return "\n".join(lines), url
+    # 想要的尺码有货，或者是没有尺码的商品（帽子、饰品等）才交给 Muse
+    sold_out = re.search(r'class="add-to-cart[^"]*\bsold-out\b', html) is not None
+    buy = not sold_out and (bool(pref) if has_sizes else m is not None)
+    return "\n".join(lines), url, buy
 
 
 # ---------- 状态 / 推送 ----------
@@ -443,6 +459,70 @@ def push(title, body, click=None, priority="high", tags="shopping_bags"):
     return False
 
 
+# ---------- 交给 Muse ----------
+
+def muse_conf():
+    """读取本机的 Muse 设置；没配置或不完整返回 None。"""
+    if not MUSE_CONF or not Path(MUSE_CONF).exists():
+        return None
+    try:
+        conf = json.loads(Path(MUSE_CONF).read_text(encoding="utf-8-sig"))
+        if all(conf.get(k) for k in ("muse_email", "smtp_user", "smtp_pass")):
+            return conf
+        print("[warn] Muse 设置不完整，跳过", file=sys.stderr)
+    except Exception as e:
+        print("[warn] Muse 设置读取失败(%s)，跳过" % type(e).__name__, file=sys.stderr)
+    return None
+
+
+def muse_mail(infos, test=False):
+    size = "%s 码" % PREF_SIZE if PREF_SIZE else "我平时穿的尺码"
+    items = "\n\n".join("%d) %s" % (i, t) for i, t in enumerate(infos, 1))
+    head = "这是一次测试，走到付款那一步就停下，不要付款。\n\n" if test else ""
+    return (("[测试] " if test else "") + "克罗心官网上新，请帮我准备下单",
+            head + "请现在打开下面的链接，帮我准备下单，每件只要 1 件：\n\n" + items + "\n\n"
+            "做法：\n"
+            "- 尺码选 %s；商品没有尺码选项就不用选。有好几个颜色时先问我要哪个。\n"
+            "- 加入购物袋，用 Checkout as Guest 结账，填我的收货地址。\n"
+            "- 付款之前必须先问我，告诉我总价，我同意了才能付款。\n"
+            "- 不止一件时，每件单独结账、单独问我。\n"
+            "- 没货、遇到验证码或者卡住了，马上停下来告诉我。\n" % size)
+
+
+def send_muse(conf, infos, test=False):
+    """发邮件给 Muse，成功返回 True。日志里不打印邮箱和密码。"""
+    subject, body = muse_mail(infos, test)
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = conf["smtp_user"], conf["muse_email"], subject
+    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid(domain="localhost")
+    msg.set_content(body)
+    for i in range(2):
+        try:
+            with smtplib.SMTP_SSL(conf.get("smtp_host", "smtp.gmail.com"), 465, timeout=15,
+                                  context=ssl.create_default_context()) as s:
+                s.login(conf["smtp_user"], conf["smtp_pass"])
+                s.send_message(msg)
+            print("[muse] 已交给 Muse：%d 件" % len(infos))
+            return True
+        except smtplib.SMTPAuthenticationError:
+            print("[error] 邮箱登录失败：邮箱地址或应用专用密码不对", file=sys.stderr)
+            return False
+        except Exception as e:
+            print("[error] 发给 Muse 失败(第 %d 次): %s" % (i + 1, type(e).__name__), file=sys.stderr)
+            time.sleep(3)
+    return False
+
+
+def hand_to_muse(infos):
+    """推送之后调用；失败只提醒用户自己买，不影响监控和状态。"""
+    conf = muse_conf()
+    if not conf or not infos:
+        return
+    if not send_muse(conf, infos[:MUSE_MAX_ITEMS]):
+        push("Chrome Hearts: Muse not reached",
+             "这次没能交给 Muse，请点开刚才的上新提醒自己买。", tags="warning")
+
+
 # ---------- 主流程 ----------
 
 def blind(state, reason):
@@ -466,6 +546,18 @@ def main():
                   "测试成功！上新 / 到货都会这样推给你，点开直达商品页。",
                   click=BASE, priority="default")
         return 0 if ok else 1
+
+    if len(sys.argv) > 2 and sys.argv[1] == "testmuse":
+        conf = muse_conf()
+        if not conf:
+            print("[error] 还没有设置 Muse", file=sys.stderr)
+            return 1
+        path = _norm_path(sys.argv[2]) or ""
+        item = products_from([path]).get(sku_from_path(path))
+        if not item:
+            print("[error] 不是官网商品链接", file=sys.stderr)
+            return 1
+        return 0 if send_muse(conf, [describe(item)[0]], test=True) else 1
 
     state = load_state()
     known_products = state.get("products") or state.get("skus") or {}
@@ -587,6 +679,7 @@ def main():
 
     # 没推送成功的条目不记入状态，下次运行会再推一次
     unsent_new, unsent_restock, unsent_links = set(), set(), set()
+    for_muse = []
 
     if total == 0:
         print("[ok] 没有变化（已知商品 %d 个，其中售罄 %d）"
@@ -598,26 +691,37 @@ def main():
                     % (total, len(new_groups), len(restock_groups), len(new_links), BASE),
                     click=BASE):
             unsent_new, unsent_restock, unsent_links = set(new_skus), set(restocked), set(new_links)
+        elif muse_conf():
+            for skus in new_groups + restock_groups:
+                info, _, buy = describe(products[skus[0]])
+                if buy:
+                    for_muse.append(info)
+                if len(for_muse) >= MUSE_MAX_ITEMS:
+                    break
     else:
         for skus in new_groups:
             pr = products[skus[0]]
             tag = "（已售罄）" if all(products[k]["sold_out"] for k in skus) else ""
             for sku in skus:
                 print("[NEW-PRODUCT] %s %s %s" % (sku, pr["name"], products[sku]["url"]))
-            info, url = describe(pr)
+            info, url, buy = describe(pr)
             if not push("Chrome Hearts NEW: %s" % pr["cat"],
                         "上新了！%s\n%s" % (tag, info), click=url):
                 unsent_new.update(skus)
+            elif buy:
+                for_muse.append(info)
         for skus in restock_groups:
             pr = products[skus[0]]
             for sku in skus:
                 print("[RESTOCK] %s %s %s" % (sku, pr["name"], products[sku]["url"]))
             why = ("之前售罄的这件重新有货" if any(known_products[k].get("sold_out") for k in skus)
                    else "下架过的这件重新上架")
-            info, url = describe(pr)
+            info, url, buy = describe(pr)
             if not push("Chrome Hearts RESTOCK: %s" % pr["cat"],
                         "到货了！%s：\n%s" % (why, info), click=url, tags="rotating_light"):
                 unsent_restock.update(skus)
+            elif buy:
+                for_muse.append(info)
         for pp in sorted(new_links):
             print("[NEW-PAGE] %s" % pp)
             if not push("Chrome Hearts NEW PAGE",
@@ -649,6 +753,7 @@ def main():
                 "images": sorted(set(known_images) | images),
                 "updated": int(time.time()),
                 "fail_streak": 0})
+    hand_to_muse(for_muse)      # 状态已存好，发邮件再慢或失败也不会重复推送
     return 0
 
 
